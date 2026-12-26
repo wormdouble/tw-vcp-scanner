@@ -149,16 +149,21 @@ def cmd_backfill(
     start_ts = time.monotonic()
     deadline_ts = start_ts + max_minutes * 60.0
 
-    existing_dates = {
-        r[0] for r in conn.execute("SELECT DISTINCT date FROM daily_bars WHERE market != 'INDEX'").fetchall()
+    twse_dates = {
+        r[0] for r in conn.execute("SELECT DISTINCT date FROM daily_bars WHERE market = 'TWSE'").fetchall()
     }
+    tpex_dates = {
+        r[0] for r in conn.execute("SELECT DISTINCT date FROM daily_bars WHERE market = 'TPEx'").fetchall()
+    }
+    complete_dates = twse_dates & tpex_dates
     print(
-        f"[backfill] Existing dates={len(existing_dates)}, target={target_trading_days}, "
+        f"[backfill] Existing TWSE={len(twse_dates)}, TPEx={len(tpex_dates)}, "
+        f"complete={len(complete_dates)}, target={target_trading_days}, "
         f"chunk_size={chunk_size}, sleep={sleep_sec}s, max_minutes={max_minutes}",
         flush=True,
     )
-    if len(existing_dates) >= target_trading_days:
-        print("[backfill] Target already reached. Nothing to backfill.", flush=True)
+    if len(complete_dates) >= target_trading_days:
+        print("[backfill] Target already reached for both TWSE and TPEx. Nothing to backfill.", flush=True)
         return
 
     # Backfill only TAIEX months that have fewer than 10 bars already stored
@@ -189,7 +194,7 @@ def cmd_backfill(
         except Exception as exc:  # noqa: BLE001
             print(f"[backfill] TAIEX {ym} warn: {exc}", flush=True)
 
-    collected = len(existing_dates)
+    collected = len(complete_dates)
     added_this_run = 0
     cursor = today
     checked = 0
@@ -199,28 +204,40 @@ def cmd_backfill(
     while collected < target_trading_days and added_this_run < chunk_size and checked < max_calendar_days:
         if time.monotonic() >= deadline_ts:
             print(
-                f"[backfill] Reached soft time limit ({max_minutes}m) after adding {added_this_run} days. "
+                f"[backfill] Reached soft time limit ({max_minutes}m) after updating {added_this_run} days. "
                 "Stopping cleanly so DB can be committed.",
                 flush=True,
             )
             break
         if cursor.weekday() < 5:  # Mon..Fri
             d_iso = cursor.isoformat()
-            if d_iso not in existing_dates:
+            need_twse = d_iso not in twse_dates
+            need_tpex = d_iso not in tpex_dates
+            if need_twse or need_tpex:
                 try:
-                    tw = fetch_twse_by_date(d_iso)
-                    time.sleep(sleep_sec)
-                    tp = fetch_tpex_by_date(d_iso)
-                    time.sleep(sleep_sec)
+                    tw: list[dict[str, Any]] = []
+                    tp: list[dict[str, Any]] = []
+                    if need_twse:
+                        tw = fetch_twse_by_date(d_iso)
+                        time.sleep(sleep_sec)
+                    if need_tpex:
+                        tp = fetch_tpex_by_date(d_iso)
+                        time.sleep(sleep_sec)
                     if tw or tp:
                         upsert_bars(conn, tw + tp)
-                        existing_dates.add(d_iso)
-                        collected += 1
+                        if tw:
+                            twse_dates.add(d_iso)
+                        if tp:
+                            tpex_dates.add(d_iso)
+                        complete_dates = twse_dates & tpex_dates
+                        collected = len(complete_dates)
                         added_this_run += 1
                         consecutive_errors = 0
                         print(
-                            f"[backfill] {d_iso}: TWSE={len(tw)} TPEx={len(tp)} "
-                            f"(run +{added_this_run}/{chunk_size}, total {collected}/{target_trading_days})",
+                            f"[backfill] {d_iso}: "
+                            f"TWSE={'skip' if not need_twse else len(tw)} "
+                            f"TPEx={'skip' if not need_tpex else len(tp)} "
+                            f"(run +{added_this_run}/{chunk_size}, complete {collected}/{target_trading_days})",
                             flush=True,
                         )
                     else:
@@ -238,8 +255,8 @@ def cmd_backfill(
     prune_old_bars(conn)
     elapsed = (time.monotonic() - start_ts) / 60.0
     print(
-        f"[backfill] Chunk finished in {elapsed:.1f}m. Added={added_this_run}, "
-        f"Total trading dates in DB={len(existing_dates)}/{target_trading_days}",
+        f"[backfill] Chunk finished in {elapsed:.1f}m. Updated={added_this_run}, "
+        f"TWSE={len(twse_dates)}, TPEx={len(tpex_dates)}, complete={len(complete_dates)}/{target_trading_days}",
         flush=True,
     )
 

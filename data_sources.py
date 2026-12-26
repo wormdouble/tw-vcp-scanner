@@ -218,9 +218,8 @@ def fetch_twse_by_date(date_iso: str) -> list[dict[str, Any]]:
 
 def fetch_tpex_by_date(date_iso: str) -> list[dict[str, Any]]:
     """Fetch all TPEx OTC stocks for a specific YYYY-MM-DD date (1 request)."""
-    d = dt.date.fromisoformat(date_iso)
-    roc_date = f"{d.year - 1911}/{d.month:02d}/{d.day:02d}"
-    params = urllib.parse.urlencode({"l": "zh-tw", "d": roc_date, "se": "EW", "o": "json"})
+    date_slash = date_iso.replace("-", "/")
+    params = urllib.parse.urlencode({"date": date_slash, "type": "EW", "response": "json"})
     url = f"https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?{params}"
     data = _http_get_json(url)
     if not isinstance(data, dict) or data.get("stat") != "ok":
