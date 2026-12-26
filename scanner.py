@@ -138,34 +138,72 @@ def cmd_update(conn: sqlite3.Connection) -> str | None:
     return asof
 
 
-def cmd_backfill(conn: sqlite3.Connection, target_trading_days: int = 260, sleep_sec: float = 0.8) -> None:
-    """One-time backfill of past N trading days using TWSE/TPEx per-date endpoints."""
+def cmd_backfill(
+    conn: sqlite3.Connection,
+    target_trading_days: int = 260,
+    chunk_size: int = 40,
+    sleep_sec: float = 0.4,
+    max_minutes: float = 18.0,
+) -> None:
+    """Chunked, resumable backfill of past N trading days using TWSE/TPEx per-date endpoints."""
+    start_ts = time.monotonic()
+    deadline_ts = start_ts + max_minutes * 60.0
+
     existing_dates = {
         r[0] for r in conn.execute("SELECT DISTINCT date FROM daily_bars WHERE market != 'INDEX'").fetchall()
     }
-    print(f"[backfill] Existing dates in DB: {len(existing_dates)}, target: {target_trading_days}")
+    print(
+        f"[backfill] Existing dates={len(existing_dates)}, target={target_trading_days}, "
+        f"chunk_size={chunk_size}, sleep={sleep_sec}s, max_minutes={max_minutes}",
+        flush=True,
+    )
+    if len(existing_dates) >= target_trading_days:
+        print("[backfill] Target already reached. Nothing to backfill.", flush=True)
+        return
 
-    # Backfill TAIEX months covering ~1.6x calendar days
+    # Backfill only TAIEX months that have fewer than 10 bars already stored
     today = dt.date.today()
     months_needed = max(6, math.ceil(target_trading_days / 18) + 2)
+    taiex_month_counts = dict(
+        conn.execute(
+            "SELECT substr(date, 1, 7) AS ym, COUNT(*) FROM daily_bars WHERE symbol='TAIEX' GROUP BY ym"
+        ).fetchall()
+    )
     for offset in range(months_needed):
+        if time.monotonic() >= deadline_ts:
+            print("[backfill] Time budget reached during TAIEX sync; stopping cleanly.", flush=True)
+            return
         y = today.year
         m = today.month - offset
         while m <= 0:
             m += 12
             y -= 1
+        ym = f"{y:04d}-{m:02d}"
+        if offset > 0 and taiex_month_counts.get(ym, 0) >= 10:
+            continue
         try:
             idx_rows = fetch_taiex_month(y, m)
             upsert_bars(conn, idx_rows)
-            time.sleep(0.4)
+            print(f"[backfill] TAIEX {ym}: {len(idx_rows)} rows", flush=True)
+            time.sleep(0.3)
         except Exception as exc:  # noqa: BLE001
-            print(f"[backfill] TAIEX {y}-{m:02d} warn: {exc}")
+            print(f"[backfill] TAIEX {ym} warn: {exc}", flush=True)
 
     collected = len(existing_dates)
+    added_this_run = 0
     cursor = today
     checked = 0
-    max_calendar_days = int(target_trading_days * 1.8) + 30
-    while collected < target_trading_days and checked < max_calendar_days:
+    consecutive_errors = 0
+    max_calendar_days = int(target_trading_days * 1.8) + 40
+
+    while collected < target_trading_days and added_this_run < chunk_size and checked < max_calendar_days:
+        if time.monotonic() >= deadline_ts:
+            print(
+                f"[backfill] Reached soft time limit ({max_minutes}m) after adding {added_this_run} days. "
+                "Stopping cleanly so DB can be committed.",
+                flush=True,
+            )
+            break
         if cursor.weekday() < 5:  # Mon..Fri
             d_iso = cursor.isoformat()
             if d_iso not in existing_dates:
@@ -178,17 +216,32 @@ def cmd_backfill(conn: sqlite3.Connection, target_trading_days: int = 260, sleep
                         upsert_bars(conn, tw + tp)
                         existing_dates.add(d_iso)
                         collected += 1
-                        print(f"[backfill] {d_iso}: TWSE={len(tw)} TPEx={len(tp)} ({collected}/{target_trading_days})")
+                        added_this_run += 1
+                        consecutive_errors = 0
+                        print(
+                            f"[backfill] {d_iso}: TWSE={len(tw)} TPEx={len(tp)} "
+                            f"(run +{added_this_run}/{chunk_size}, total {collected}/{target_trading_days})",
+                            flush=True,
+                        )
                     else:
-                        print(f"[backfill] {d_iso}: holiday/no data")
+                        print(f"[backfill] {d_iso}: holiday/no data", flush=True)
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[backfill] {d_iso}: error {exc}")
+                    consecutive_errors += 1
+                    print(f"[backfill] {d_iso}: error ({consecutive_errors}): {exc}", flush=True)
+                    if consecutive_errors >= 8:
+                        print("[backfill] Too many consecutive errors; stopping cleanly to save progress.", flush=True)
+                        break
                     time.sleep(sleep_sec * 2)
         cursor -= dt.timedelta(days=1)
         checked += 1
 
     prune_old_bars(conn)
-    print(f"[backfill] Done. Total trading dates in DB: {len(existing_dates)}")
+    elapsed = (time.monotonic() - start_ts) / 60.0
+    print(
+        f"[backfill] Chunk finished in {elapsed:.1f}m. Added={added_this_run}, "
+        f"Total trading dates in DB={len(existing_dates)}/{target_trading_days}",
+        flush=True,
+    )
 
 
 def _load_all_series(conn: sqlite3.Connection) -> tuple[str | None, list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -432,6 +485,9 @@ def main() -> int:
     group.add_argument("--backfill", type=int, metavar="DAYS", help="One-time backfill of past N trading days")
     group.add_argument("--scan-only", action="store_true", help="Run scan on existing DB only")
     group.add_argument("--demo", action="store_true", help="Run with synthetic data to test JSON output")
+    parser.add_argument("--chunk-size", type=int, default=40, help="Max new trading days to fetch per backfill run")
+    parser.add_argument("--sleep", type=float, default=0.4, help="Seconds to sleep between requests during backfill")
+    parser.add_argument("--max-minutes", type=float, default=18.0, help="Soft time budget for a backfill run")
     parser.add_argument("--out", type=Path, default=OUT_PATH, help="Output picks.json path")
     parser.add_argument("--db", type=Path, default=DB_PATH, help="SQLite DB path")
     args = parser.parse_args()
@@ -444,7 +500,13 @@ def main() -> int:
     conn = init_db(args.db)
     try:
         if args.backfill:
-            cmd_backfill(conn, target_trading_days=args.backfill)
+            cmd_backfill(
+                conn,
+                target_trading_days=args.backfill,
+                chunk_size=args.chunk_size,
+                sleep_sec=args.sleep,
+                max_minutes=args.max_minutes,
+            )
             run_scan(conn, out_path=args.out)
         elif args.scan_only:
             run_scan(conn, out_path=args.out)

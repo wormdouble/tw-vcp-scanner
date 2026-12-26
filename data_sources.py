@@ -24,7 +24,7 @@ def _ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-def _http_get_json(url: str, timeout: int = 25, retries: int = 3) -> Any:
+def _http_get_json(url: str, timeout: int = 12, retries: int = 2) -> Any:
     """Fetch URL and parse JSON with simple retry backoff."""
     last_err: Exception | None = None
     for attempt in range(retries):
@@ -39,7 +39,7 @@ def _http_get_json(url: str, timeout: int = 25, retries: int = 3) -> Any:
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             if attempt < retries - 1:
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(f"HTTP GET failed for {url}: {last_err}")
 
 
